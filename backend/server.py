@@ -111,7 +111,9 @@ openai.api_key = os.environ.get('OPENAI_API_KEY', '')
 # Claude via Emergent LLM Key
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 
-# Models — set in the environment to switch without a code change
+# Models — set in the environment to switch without a code change.
+# Sonnet: Snap, food search (web lookups, restaurant orders), AI estimates, meal plans,
+#         workout programs, body analyser.  Haiku: Ask InterFitAI chat, meal swap.
 # (e.g. back to claude-sonnet-4-5-20250929 / claude-haiku-4-5-20251001).
 CLAUDE_SONNET_MODEL = os.environ.get('CLAUDE_SONNET_MODEL', 'claude-sonnet-5-5')
 CLAUDE_HAIKU_MODEL = os.environ.get('CLAUDE_HAIKU_MODEL', 'claude-haiku-5-5')
@@ -8279,7 +8281,8 @@ def _split_addons(order: list) -> list:
 async def _parse_order(query: str):
     """A restaurant order → [{'item', 'qty', 'parts'}], or None if it can't be read."""
     try:
-        raw = await call_claude_haiku(system_message=_ORDER_PROMPT, user_message=query, max_tokens=500)
+        # Sonnet: the order split decides what gets counted (food search is the most-used feature)
+        raw = await call_claude_sonnet(system_message=_ORDER_PROMPT, user_message=query, max_tokens=500)
         content = (raw or "").strip()
         m = re.search(r"\{[\s\S]+\}", content)
         items = json.loads(m.group(0) if m else content).get("items") or []
@@ -8689,7 +8692,9 @@ async def _web_lookup(query: str, country: str = ""):
             "Set found=false if the results do not contain real nutrition data for this food."
         )
         try:
-            raw = await call_claude_haiku(
+            # Sonnet: reading the right column / serve from a nutrition page is where
+            # accuracy matters most; the answer is saved, so it runs once per food
+            raw = await call_claude_sonnet(
                 system_message=system_prompt,
                 user_message=f"Food: {query}" + (f" (in {where})" if where else "") +
                              f"\n\nWeb search results:\n{search_content}",

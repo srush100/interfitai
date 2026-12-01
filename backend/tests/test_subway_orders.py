@@ -59,12 +59,12 @@ def test_addon_without_with_or_and_is_its_own_item():
     class DB:
         food_lookups = Coll()
 
-    old = (server._off_lookup, server._web_lookup, server.call_claude_haiku, server.db)
-    server._off_lookup, server._web_lookup, server.call_claude_haiku, server.db = none, web, haiku, DB()
+    old = (server._off_lookup, server._web_lookup, server.call_claude_sonnet, server.db)
+    server._off_lookup, server._web_lookup, server.call_claude_sonnet, server.db = none, web, haiku, DB()
     try:
         r = asyncio.run(server.lookup_food(q, "AU"))
     finally:
-        server._off_lookup, server._web_lookup, server.call_claude_haiku, server.db = old
+        server._off_lookup, server._web_lookup, server.call_claude_sonnet, server.db = old
     assert looked == ["zambreros big burrito chipotle sauce", "zambreros extra chicken"]
     assert r["calories"] == 200
 
