@@ -111,7 +111,9 @@ openai.api_key = os.environ.get('OPENAI_API_KEY', '')
 # Claude via Emergent LLM Key
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 
-# Models — set in the environment to switch without a code change
+# Models — set in the environment to switch without a code change.
+# Sonnet: Snap, food search (web lookups, restaurant orders), AI estimates, meal plans,
+#         workout programs, body analyser.  Haiku: Ask InterFitAI chat, meal swap.
 # (e.g. back to claude-sonnet-4-5-20250929 / claude-haiku-4-5-20251001).
 CLAUDE_SONNET_MODEL = os.environ.get('CLAUDE_SONNET_MODEL', 'claude-sonnet-5-5')
 CLAUDE_HAIKU_MODEL = os.environ.get('CLAUDE_HAIKU_MODEL', 'claude-haiku-5-5')
@@ -6765,6 +6767,60 @@ def detect_hallucination(per_100g: dict, food_name: str) -> tuple[bool, dict | N
     max_div = max(divs)
     return (max_div > 1.0), ref, max_div
 
+def _printed_kcal(e) -> float:
+    """{'value': 208, 'unit': 'kJ'} → 49.7 calories; {'value': 50, 'unit': 'Cal'} → 50."""
+    if not isinstance(e, dict):
+        return 0.0
+    try:
+        v = float(e.get("value") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    unit = str(e.get("unit") or "").strip().lower()
+    if v <= 0:
+        return 0.0
+    if unit in ("kj", "kilojoule", "kilojoules"):
+        return v / 4.184
+    if unit in ("kcal", "cal", "calorie", "calories", "kilocalorie", "kilocalories"):
+        return v
+    return 0.0
+
+
+def _label_energy_fix(per_100g, food_data: dict, serving_g, food_name: str = ""):
+    """Label calories the code can trust:
+    1. the printed energy (kJ converted ÷ 4.184 here, never by the AI) replaces
+       the AI's own calorie number, per 100 g and per serving;
+    2. if the calories still don't fit the label's protein / carbs / fat (more
+       than 30% off), they were misread: work them out from the macros
+       (4 / 4 / 9, fibre 2) instead of logging a wrong number."""
+    food_data = dict(food_data or {})
+    kcal100 = _printed_kcal(food_data.get("energy_100g_printed"))
+    kcal_serv = _printed_kcal(food_data.get("energy_serving_printed"))
+    if kcal_serv > 0:
+        food_data["calories"] = round(kcal_serv, 1)
+    if isinstance(per_100g, dict):
+        per_100g = dict(per_100g)
+        if kcal100 > 0:
+            if abs(float(per_100g.get("calories") or 0) - kcal100) > 2:
+                logger.warning(f"[label-energy] food='{food_name}' AI calories {per_100g.get('calories')}/100g → "
+                               f"printed {food_data.get('energy_100g_printed')} = {kcal100:.0f} cal")
+            per_100g["calories"] = round(kcal100, 1)
+        elif kcal_serv > 0 and serving_g and float(serving_g) > 0:
+            per_100g["calories"] = round(kcal_serv * 100 / float(serving_g), 1)
+        ok, why = _is_physically_plausible_per_100g(per_100g)
+        if not ok and why.startswith("cal_atwater_mismatch"):
+            try:
+                p, c, f = (float(per_100g.get(k) or 0) for k in ("protein", "carbs", "fats"))
+                fib = float(per_100g.get("fiber") or per_100g.get("fibre") or 0)
+            except (TypeError, ValueError):
+                return per_100g, food_data
+            derived = round(p * 4 + c * 4 + f * 9 + fib * 2, 1)
+            if derived > 0:
+                logger.warning(f"[label-energy] food='{food_name}' calories {per_100g.get('calories')}/100g don't fit "
+                               f"the macros ({why}) → {derived} from protein/carbs/fat")
+                per_100g["calories"] = derived
+    return per_100g, food_data
+
+
 def _round_portion(g: float):
     g = round(float(g), 1)
     return int(g) if g.is_integer() else g
@@ -6863,7 +6919,7 @@ C. Row mapping is exact:
    • carbs    ← ONLY the "Carbohydrate" / "Total carbohydrate" row (NEVER "Saturated", "Sugars", "Fibre", "Sodium", or any fat row)
    • fats     ← ONLY the "Fat, total" row (never "Saturated" or "Trans" alone)
    • "<1.0g"  ← record as 1.0 or lower, never blank
-D. ENERGY IS TRANSCRIBED, NEVER DERIVED. Copy the printed kJ or Cal value (convert kJ ÷ 4.184 if needed) and set `energy_source: "label"`. Do NOT compute calories from P*4 + C*4 + F*9 when a label energy row exists — AU/EU labels use food-specific Atwater factors and exclude fibre from carbs.
+D. ENERGY IS TRANSCRIBED, NEVER DERIVED. Copy the printed energy number AND its unit exactly as printed into `energy_100g_printed` ({"value": 208, "unit": "kJ"}) and `energy_serving_printed` ({"value": 520, "unit": "kJ"}) – do NOT convert, the app converts kJ to calories itself. Also fill `per_100g.calories` as best you can and set `energy_source: "label"`. Do NOT compute calories from P*4 + C*4 + F*9 when a label energy row exists — AU/EU labels use food-specific Atwater factors and exclude fibre from carbs.
 E. If a per-100g energy row is illegible, set `energy_source: "derived"`.
 
 F. PORTION REFERENCE POINTS — you MUST also return these three fields so the app can convert any portion the user states into grams:
@@ -6904,6 +6960,7 @@ Respond with ONLY valid JSON, no other text. Exact schema:
   "per_100g": {"calories": 143, "protein": 12.2, "carbs": 1.3, "fats": 9.9},
   "calories": 149, "protein": 12.7, "carbs": 1.4, "fats": 10.3,
   "fiber": 0, "sugar": 0.4, "sodium": 140,
+  "energy_100g_printed": {"value": 598, "unit": "kJ"}, "energy_serving_printed": {"value": 622, "unit": "kJ"},
   "energy_source": "label",
   "servings_per_package": 6,
   "package_size_g": 624,
@@ -7078,6 +7135,10 @@ For labels, the `calories/protein/carbs/fats` top-level fields describe ONE labe
             if derived:
                 _per_100g = derived
                 _per_100g_source = "derived_from_serving"
+
+        # Energy: the printed number and unit, converted here (an AI once turned
+        # 208 kJ into 83 cal, ÷2.5 instead of ÷4.184: 383 cal logged instead of 230)
+        _per_100g, food_data = _label_energy_fix(_per_100g, food_data, _model_serving_g, food_name_raw)
 
         # Hallucination check on per_100g against reference table.
         #
@@ -8066,7 +8127,8 @@ async def lookup_food(query: str, country: str = "", force_web: bool = False, wh
         return database_meal_result(query, calc)
     if not whole:
         if FoodLookup.is_chain(query):
-            if re.search(r",|;|\+|&|\band\b|\bplus\b|\bwith\b|\bon\b|^\d", query):
+            # an order: several items, or add-ons ("… extra chicken", "add bacon", "side of chips")
+            if re.search(r",|;|\+|&|\band\b|\bplus\b|\bwith\b|\bon\b|^\d|\bextra\b|\badd\b|\bside of\b", query):
                 order = await _lookup_order(query, country, force_web)
                 if order:
                     return order
@@ -8140,14 +8202,38 @@ _ORDER_PROMPT = (
     "- Add-ons and extras ('extra chicken', 'add bacon', 'double patty', 'extra cheese') are their own "
     "item, named with the restaurant (\"oporto extra chicken\"); the menu item stays as on the menu "
     "(\"Oporto Pulled Chicken Bowl\").\n"
-    "- Keep the user's words. Never add anything they didn't mention."
+    "- Keep the user's words. Never add anything they didn't mention – except the bread: a sub always has "
+    "bread, so if no bread is named, add the restaurant's standard white bread at the sub's size "
+    "(\"subway footlong white bread\")."
 )
+
+# A sub without its bread would be counted 300-500 calories short
+_BREAD_WORDS = re.compile(r"\b(bread|roll|wrap|flatbread|bowl|salad|wholemeal|white|multigrain|italian|herbs?|"
+                          r"honey oat|rye|sourdough|gluten|wheat|lavash|tortilla|protein pocket)\b", re.I)
+
+
+def _add_sub_bread(order: list, chain: str) -> list:
+    """Subway: a build-your-own sub with no bread named gets the standard white
+    bread at the sub's size (footlong / 6 inch), so the total isn't short."""
+    if not chain.startswith("subway"):
+        return order
+    out = []
+    for it in order:
+        parts = list(it.get("parts") or [])
+        text = " ".join([it.get("item", "")] + parts)
+        if parts and not any(_BREAD_WORDS.search(p) for p in parts) and not re.search(r"\b(wrap|bowl|salad)\b", text, re.I):
+            size = "footlong" if re.search(r"foot ?long", text, re.I) else "6 inch"
+            parts = [f"subway {size} white bread"] + parts
+        out.append({**it, "parts": parts})
+    return out
 
 # "… with extra chicken", "add bacon", "double patty": the add-on is its own item.
 # "extra large / extra crispy …" is a size or style, not an add-on.
 _NOT_ADDON = r"(?!(?:large|small|hot|spicy|crispy|crunchy|thick|thin|well|light|lean)\b)"
 _ADDON_RE = re.compile(
-    r"\s*(?:\b(?:but\s+)?with\s+)?\b((?:extra|add|added|double|plus extra)\s+" + _NOT_ADDON +
+    # "double" is an add-on only after "with" ("with double chicken"); on its own it is
+    # part of a menu name (Double Cheeseburger, Double Whopper, Double Down)
+    r"\s*(?:\b(?:but\s+)?with\s+)?\b((?:extra|add|added|plus extra|(?<=with )double)\s+" + _NOT_ADDON +
     r"[a-z][a-z ]*?|(?<=but with )[a-z][a-z ]*?)\s*(?=$|,|\band\b|\bwith\b)", re.I)
 _BUT_WITH_RE = re.compile(r"\s*\bbut\s+with\s+([a-z][a-z ]*?)\s*(?=$|,|\band\b)", re.I)
 _SIDE_RE = re.compile(r"\s*\b(?:with\s+)?(?:a\s+)?side\s+of\s+([a-z][a-z ]*?)\s*(?=$|,|\band\b|\bwith\b)", re.I)
@@ -8195,7 +8281,8 @@ def _split_addons(order: list) -> list:
 async def _parse_order(query: str):
     """A restaurant order → [{'item', 'qty', 'parts'}], or None if it can't be read."""
     try:
-        raw = await call_claude_haiku(system_message=_ORDER_PROMPT, user_message=query, max_tokens=500)
+        # Sonnet: the order split decides what gets counted (food search is the most-used feature)
+        raw = await call_claude_sonnet(system_message=_ORDER_PROMPT, user_message=query, max_tokens=500)
         content = (raw or "").strip()
         m = re.search(r"\{[\s\S]+\}", content)
         items = json.loads(m.group(0) if m else content).get("items") or []
@@ -8248,7 +8335,7 @@ async def _lookup_order(query: str, country: str, force_web: bool):
     if order is None:   # can't read it: split on and / , / + (never 'with': "whopper with cheese")
         order = [{"item": x.strip(), "qty": 1, "parts": []}
                  for x in re.split(r"\s*(?:,|;|\+|&|\band\b|\bplus\b)\s*", query) if x.strip()]
-    order = _split_addons(order)
+    order = _add_sub_bread(_split_addons(order), chain)
     if len(order) == 1 and not order[0]["parts"] and order[0]["qty"] == 1:
         return None
 
@@ -8605,7 +8692,9 @@ async def _web_lookup(query: str, country: str = ""):
             "Set found=false if the results do not contain real nutrition data for this food."
         )
         try:
-            raw = await call_claude_haiku(
+            # Sonnet: reading the right column / serve from a nutrition page is where
+            # accuracy matters most; the answer is saved, so it runs once per food
+            raw = await call_claude_sonnet(
                 system_message=system_prompt,
                 user_message=f"Food: {query}" + (f" (in {where})" if where else "") +
                              f"\n\nWeb search results:\n{search_content}",
